@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>AutoLoad Excel</string>
+    <key>CFBundleExecutable</key>
+    <string>autoload-excel</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.autoload-excel.agent</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>AutoLoad Excel</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>AutoLoad Excel 需要与 Microsoft Excel 通信，以在外部程序写入表格后自动重载数据并保留您的当前工作表和浏览位置。</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Excel &amp; Spreadsheet Document</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>xlsx</string>
+                <string>xlsm</string>
+                <string>xls</string>
+                <string>xlsb</string>
+                <string>xltx</string>
+                <string>xltm</string>
+                <string>ods</string>
+                <string>csv</string>
+                <string>tsv</string>
+            </array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.openxmlformats.spreadsheetml.sheet</string>
+                <string>com.microsoft.excel.openxmlformats.spreadsheetml.sheet</string>
+                <string>org.openxmlformats.spreadsheetml.sheet.macroenabled</string>
+                <string>com.microsoft.excel.openxmlformats.spreadsheetml.sheet.macroenabled</string>
+                <string>com.microsoft.excel.xls</string>
+                <string>com.microsoft.excel.sheet.binary.macroenabled</string>
+                <string>org.openxmlformats.spreadsheetml.template</string>
+                <string>com.microsoft.excel.openxmlformats.spreadsheetml.template</string>
+                <string>org.openxmlformats.spreadsheetml.template.macroenabled</string>
+                <string>com.microsoft.excel.openxmlformats.spreadsheetml.template.macroenabled</string>
+                <string>org.oasis-open.opendocument.spreadsheet</string>
+                <string>public.comma-separated-values-text</string>
+                <string>public.tab-separated-values-text</string>
+                <string>public.spreadsheet</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

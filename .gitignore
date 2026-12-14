@@ -1,0 +1,13 @@
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build artifacts (generated locally via ./build.sh or ./install.sh)
+build/
+Resources/AppIcon.icns
+
+# Local logs / temporary files
+*.log
+*.tmp

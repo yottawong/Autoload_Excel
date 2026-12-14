@@ -1,0 +1,41 @@
+name: Build and Release macOS Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build AutoLoadExcel.app and Quick Action
+        run: |
+          chmod +x build.sh install.sh uninstall.sh Resources/generate_quick_action.py Resources/generate_icon.swift Tests/run_tests.sh
+          ./build.sh
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "build/AutoLoadExcel.app" "dist/AutoLoadExcel-app.zip"
+          mkdir -p dist/AutoLoadExcel-macOS
+          cp -R "build/AutoLoadExcel.app" dist/AutoLoadExcel-macOS/
+          cp -R "build/AutoLoad Excel.workflow" dist/AutoLoadExcel-macOS/
+          cp install.sh uninstall.sh README.md dist/AutoLoadExcel-macOS/
+          ditto -c -k --sequesterRsrc --keepParent "dist/AutoLoadExcel-macOS" "dist/AutoLoadExcel-macOS.zip"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/AutoLoadExcel-macOS.zip
+            dist/AutoLoadExcel-app.zip
+          generate_release_notes: true
