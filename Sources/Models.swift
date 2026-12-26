@@ -48,7 +48,7 @@ enum AppConfig {
         runtimeDirectory.appendingPathComponent("daemon.pid").path
     }
 
-    static var logFilePath: String {
+    static let logFilePath: String = {
         if let override = ProcessInfo.processInfo.environment["AUTOLOAD_EXCEL_LOG_PATH"], !override.isEmpty {
             return override
         }
@@ -63,39 +63,39 @@ enum AppConfig {
             }
         }
         return runtimeDirectory.appendingPathComponent("AutoLoadExcel.log").path
-    }
+    }()
 
     /// Default debounce after filesystem write bursts settle (seconds).
-    static var debounceSeconds: TimeInterval {
+    static let debounceSeconds: TimeInterval = {
         if let s = ProcessInfo.processInfo.environment["AUTOLOAD_EXCEL_DEBOUNCE_MS"],
            let ms = Double(s), ms >= 50, ms <= 10_000 {
             return ms / 1000.0
         }
         return 0.45
-    }
+    }()
 
     /// Kernel FSEvents coalescing latency (seconds). Reduces wakeups and battery drain.
-    static var fsEventsLatency: CFTimeInterval {
+    static let fsEventsLatency: CFTimeInterval = {
         if let s = ProcessInfo.processInfo.environment["AUTOLOAD_EXCEL_FS_LATENCY_MS"],
            let ms = Double(s), ms >= 20, ms <= 5_000 {
             return ms / 1000.0
         }
         return 0.15
-    }
+    }()
 
     /// Fallback check interval (seconds) ONLY for files that do not emit Excel ~$ lock files (e.g. CSV).
     /// Runs with wide timer leeway so macOS coalesces wakeups for near-zero energy impact.
-    static var locklessSweepInterval: TimeInterval {
+    static let locklessSweepInterval: TimeInterval = {
         if let s = ProcessInfo.processInfo.environment["AUTOLOAD_EXCEL_SWEEP_SECONDS"],
            let sec = Double(s), sec >= 5, sec <= 3600 {
             return sec
         }
         return 300.0 // 5 minutes
-    }
+    }()
 
-    static var isDryRun: Bool {
+    static let isDryRun: Bool = {
         ProcessInfo.processInfo.environment["AUTOLOAD_EXCEL_DRY_RUN"] == "1"
-    }
+    }()
 
     static func canonicalPath(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
@@ -130,24 +130,6 @@ enum AppConfig {
             candidates.append("~$" + String(name.dropFirst(1)))
         }
         return candidates
-    }
-
-    static func matchesExcelLockFilename(_ eventFilename: String, for filePath: String) -> Bool {
-        guard eventFilename.hasPrefix("~$") else { return false }
-        return excelLockFilenameCandidates(for: filePath).contains(eventFilename)
-    }
-}
-
-// MARK: - File Fingerprint
-
-struct FileFingerprint: Codable, Equatable, Sendable {
-    let size: UInt64
-    let mtimeNanoseconds: Int64
-    let inode: UInt64
-    let sha256: String?
-
-    func quickMatches(_ other: FileFingerprint) -> Bool {
-        size == other.size && mtimeNanoseconds == other.mtimeNanoseconds && inode == other.inode
     }
 }
 

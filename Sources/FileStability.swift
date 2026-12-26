@@ -2,6 +2,11 @@ import Foundation
 import CryptoKit
 import Darwin
 
+struct FileFingerprint: Sendable {
+    let stat: FileStability.QuickStat
+    let sha256: SHA256.Digest
+}
+
 /// Zero-bloat file stat, structural integrity verification, and hardware-accelerated hashing.
 enum FileStability {
     struct QuickStat: Equatable, Sendable {
@@ -30,10 +35,7 @@ enum FileStability {
     ///   End-Of-Central-Directory (EOCD, PK\x05\x06) whose comment length matches EOF exactly.
     /// - For legacy OLE2 (.xls): checks OLE2 magic header and minimum sector size (512 bytes).
     /// - For text formats (.csv/.tsv): accepts any non-empty readable file (or empty if intentional after quiescence).
-    static func isStructurallyComplete(path: String) -> Bool {
-        guard let st = quickStat(path: path) else { return false }
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-
+    static func isStructurallyComplete(path: String, ext: String, stat st: QuickStat) -> Bool {
         if AppConfig.zipBasedExtensions.contains(ext) {
             return isValidCompleteZip(path: path, fileSize: st.size)
         }
@@ -56,7 +58,7 @@ enum FileStability {
         return FileManager.default.isReadableFile(atPath: path)
     }
 
-    /// O(1) I/O ZIP completeness check: reads 4 header bytes + up to 65,557 tail bytes.
+    /// Read 4 header bytes and 22 footer bytes, falling back to a bounded scan for ZIP comments.
     private static func isValidCompleteZip(path: String, fileSize: UInt64) -> Bool {
         // Minimum valid ZIP (empty archive) is 22 bytes; real .xlsx is always > 100 bytes
         guard fileSize >= 22 else { return false }
@@ -71,6 +73,12 @@ enum FileStability {
             (header[0] == 0x50 && header[1] == 0x4B && header[2] == 0x05 && header[3] == 0x06)
         guard validHeader else { return false }
 
+        // Most spreadsheets have no ZIP comment. Try the final record before reading 64 KiB.
+        guard (try? fh.seek(toOffset: fileSize - 22)) != nil,
+              let record = try? fh.read(upToCount: 22), record.count == 22 else { return false }
+        if hasValidEOCD(record, fileSize: fileSize) { return true }
+        if fileSize == 22 { return false }
+
         // 2. Scan backwards in the tail for EOCD signature PK\x05\x06 (0x50 0x4B 0x05 0x06)
         //    Max ZIP comment length is 65535 + 22 bytes EOCD record = 65557 bytes.
         let tailLen = min(fileSize, UInt64(65557))
@@ -80,70 +88,63 @@ enum FileStability {
         } catch {
             return false
         }
-        guard let tail = try? fh.read(upToCount: Int(tailLen)), tail.count >= 22 else { return false }
-
-        let bytes = [UInt8](tail)
-        let count = bytes.count
-        var i = count - 22
-        while i >= 0 {
-            if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
-                // Comment length is uint16 little-endian at offset +20
-                let commentLen = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
-                if i + 22 + commentLen == count {
-                    // Validate central directory offset fits within file (unless ZIP64 0xFFFFFFFF)
-                    let cdOffset =
-                        UInt32(bytes[i + 16]) |
-                        (UInt32(bytes[i + 17]) << 8) |
-                        (UInt32(bytes[i + 18]) << 16) |
-                        (UInt32(bytes[i + 19]) << 24)
-                    if cdOffset == 0xFFFF_FFFF || UInt64(cdOffset) < fileSize {
-                        return true
-                    }
-                }
-            }
-            i -= 1
-        }
-        return false
+        guard let tail = try? fh.read(upToCount: Int(tailLen)), tail.count == Int(tailLen) else { return false }
+        return hasValidEOCD(tail, fileSize: fileSize)
     }
 
-    /// Computes streaming SHA-256 using Apple CryptoKit with a fixed 64 KB buffer.
-    static func sha256(path: String) -> String? {
-        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? fh.close() }
+    private static func hasValidEOCD(_ tail: Data, fileSize: UInt64) -> Bool {
+        tail.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            let count = bytes.count
+            var i = count - 22
+            while i >= 0 {
+                if bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 {
+                    // Comment length is uint16 little-endian at offset +20
+                    let commentLen = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
+                    if i + 22 + commentLen == count {
+                        // Validate central directory offset fits within file (unless ZIP64 0xFFFFFFFF)
+                        let cdOffset =
+                            UInt32(bytes[i + 16]) |
+                            (UInt32(bytes[i + 17]) << 8) |
+                            (UInt32(bytes[i + 18]) << 16) |
+                            (UInt32(bytes[i + 19]) << 24)
+                        if cdOffset == 0xFFFF_FFFF || UInt64(cdOffset) < fileSize {
+                            return true
+                        }
+                    }
+                }
+                i -= 1
+            }
+            return false
+        }
+    }
+
+    /// Reuse one buffer throughout the read and keep the binary digest for comparisons.
+    static func fingerprint(
+        path: String, expected: QuickStat? = nil, isCancelled: () -> Bool = { false }
+    ) -> FileFingerprint? {
+        guard let st = expected ?? quickStat(path: path) else { return nil }
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
 
         var hasher = SHA256()
-        let chunkSize = 64 * 1024
-        var failed = false
-        while true {
-            let done: Bool = autoreleasepool {
-                do {
-                    guard let chunk = try fh.read(upToCount: chunkSize), !chunk.isEmpty else {
-                        return true // EOF reached cleanly
-                    }
-                    hasher.update(data: chunk)
-                    return false
-                } catch {
-                    failed = true
-                    return true
-                }
+        // Limit the read to the snapshot size, even if the writer keeps appending.
+        var remaining = Int(st.size)
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: min(remaining, 64 * 1024), alignment: 16)
+        defer { buffer.deallocate() }
+        while remaining > 0 {
+            guard !isCancelled() else { return nil }
+            let n = read(fd, buffer.baseAddress, min(remaining, buffer.count))
+            if n == 0 { return nil } // Truncated during the read.
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
             }
-            if failed { return nil }
-            if done { break }
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: buffer[..<n]))
+            remaining -= n
         }
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// Computes full fingerprint (quick stat + streaming SHA-256).
-    static func fingerprint(path: String) -> FileFingerprint? {
-        guard let st = quickStat(path: path) else { return nil }
-        let hash = sha256(path: path)
-        return FileFingerprint(
-            size: st.size,
-            mtimeNanoseconds: st.mtimeNanoseconds,
-            inode: st.inode,
-            sha256: hash
-        )
+        guard quickStat(path: path) == st else { return nil }
+        return FileFingerprint(stat: st, sha256: hasher.finalize())
     }
 
     /// Current process physical memory footprint in MB (matches macOS Activity Monitor).

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 
 /// Bridge to Microsoft Excel via native NSWorkspace (sandbox-safe file opening without Grant Access popups)
 /// and compiled in-process NSAppleScript (zero subprocess overhead, zero string-injection risk, no focus stealing).
@@ -64,55 +65,64 @@ final class ExcelBridge: @unchecked Sendable {
         }
 
         // If Excel is already running and already has this workbook open, just focus it.
-        if isExcelRunning(), case .some(true) = isWorkbookOpen(path: path) {
-            _ = focusWorkbook(path: path)
+        if focusWorkbook(path: path) {
             return .success(())
         }
 
         // Open via NSWorkspace so macOS attaches an App Sandbox file access token automatically
         // (avoids Microsoft Excel's "Grant File Access" modal dialog!).
-        let fileURL = URL(fileURLWithPath: path)
+        return openFile(path: path, excelURL: excelURL, activate: true)
+    }
+
+    /// Called on background queues. A late callback after timeout must not race the caller.
+    private func openFile(path: String, excelURL: URL, activate: Bool) -> Result<Void, Error> {
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-
+        config.activates = activate
         let sem = DispatchSemaphore(value: 0)
-        var openError: Error?
-
-        NSWorkspace.shared.open([fileURL], withApplicationAt: excelURL, configuration: config) { _, err in
-            openError = err
+        let error = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        NSWorkspace.shared.open([URL(fileURLWithPath: path)], withApplicationAt: excelURL, configuration: config) { _, err in
+            error.withLock { $0 = err }
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + 15.0)
-
-        if let err = openError {
-            return .failure(err)
+        guard sem.wait(timeout: .now() + 15.0) == .success else {
+            return .failure(NSError(domain: AppConfig.bundleIdentifier, code: 3,
+                                    userInfo: [NSLocalizedDescriptionKey: "等待 Excel 打开工作簿超时"]))
         }
+        if let err = error.withLock({ $0 }) { return .failure(err) }
         return .success(())
     }
 
     // MARK: - Query & Reload Operations
 
-    /// Returns true if workbook is open in Excel, false if definitely closed (or Excel not running),
-    /// or nil if Excel was temporarily busy / denied permission (so caller does not wrongly unwatch).
-    func isWorkbookOpen(path: String) -> Bool? {
-        if AppConfig.isDryRun { return true }
-        guard isExcelRunning() else { return false }
-
-        let (p1, p2, name) = pathVariants(for: path)
-        let result = callHandler("autoload_is_open", args: [p1, p2, name])
-        switch result {
-        case .success(let value):
-            if value == "OPEN" { return true }
-            if value == "CLOSED" { return false }
-            return nil
+    /// One Excel enumeration for the entire batch. An incomplete reply cannot prove closure.
+    func closedWorkbooks(paths: [String]) -> Set<String> {
+        guard !AppConfig.isDryRun, !paths.isEmpty, isExcelRunning() else { return [] }
+        switch callDescriptor("autoload_open_paths", args: []) {
         case .failure(let err):
-            Logger.shared.warn("isWorkbookOpen error for \(name): \(err.localizedDescription)")
-            return nil
+            Logger.shared.warn("Could not check open workbooks: \(err.localizedDescription)")
+            return []
+        case .success(let list):
+            return closedPaths(paths, snapshot: list)
         }
     }
 
+    func closedPaths(_ paths: [String], snapshot: NSAppleEventDescriptor) -> Set<String> {
+        guard snapshot.descriptorType == typeAEList else { return [] }
+        var open = Set<String>()
+        for index in 0..<snapshot.numberOfItems {
+            guard let value = snapshot.atIndex(index + 1)?.stringValue, !value.isEmpty else { return [] }
+            open.insert(value.lowercased())
+        }
+        return Set(paths.filter { path in
+            let (primary, alternate, name) = pathVariants(for: path)
+            // Cloud workbooks can expose only a filename. Keep ambiguous watches active.
+            return !open.contains(primary.lowercased()) && !open.contains(alternate.lowercased())
+                && !open.contains("cloud:" + name.lowercased())
+        })
+    }
+
     /// Focuses an already-open workbook (used when user re-triggers AutoLoad on an open file).
-    func focusWorkbook(path: String) -> Bool {
+    private func focusWorkbook(path: String) -> Bool {
         if AppConfig.isDryRun { return true }
         guard isExcelRunning() else { return false }
         let (p1, p2, name) = pathVariants(for: path)
@@ -159,19 +169,7 @@ final class ExcelBridge: @unchecked Sendable {
             return .busyOrError("Microsoft Excel.app not found")
         }
 
-        let fileURL = URL(fileURLWithPath: path)
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false // CRITICAL: do not steal focus from the user's AI / editor window!
-
-        let sem = DispatchSemaphore(value: 0)
-        var openErr: Error?
-        NSWorkspace.shared.open([fileURL], withApplicationAt: excelURL, configuration: config) { _, err in
-            openErr = err
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 15.0)
-
-        if let err = openErr {
+        if case .failure(let err) = openFile(path: path, excelURL: excelURL, activate: false) {
             return .busyOrError("NSWorkspace open failed: \(err.localizedDescription)")
         }
 
@@ -180,15 +178,14 @@ final class ExcelBridge: @unchecked Sendable {
         var reopened = false
         for delayMs in waitDelaysMs {
             usleep(delayMs * 1000)
-            if isWorkbookOpen(path: path) == true {
+            guard isExcelRunning() else { return .excelNotRunning }
+            if restoreViewState(path: path, state: state) {
                 reopened = true
                 break
             }
         }
 
-        if reopened {
-            restoreViewState(path: path, state: state)
-        } else {
+        if !reopened {
             Logger.shared.warn("Workbook reopened via NSWorkspace, but timed out waiting to restore view state: \(path)")
         }
 
@@ -239,7 +236,7 @@ final class ExcelBridge: @unchecked Sendable {
         }
     }
 
-    private func restoreViewState(path: String, state: WorkbookViewState) {
+    private func restoreViewState(path: String, state: WorkbookViewState) -> Bool {
         let (p1, p2, name) = pathVariants(for: path)
         let boundsStr = state.bounds.map { $0.map(String.init).joined(separator: ",") } ?? ""
         let args: [String] = [
@@ -254,8 +251,12 @@ final class ExcelBridge: @unchecked Sendable {
             state.zoom.map(String.init) ?? "",
             state.miniaturized ? "true" : "false"
         ]
-        if case .failure(let err) = callHandler("autoload_restore_state", args: args) {
-            Logger.shared.warn("restoreViewState failed for \(name): \(err.localizedDescription)")
+        // The restore handler already checks readiness. Avoid a second workbook lookup.
+        switch callHandler("autoload_restore_state", args: args) {
+        case .success(let value): return value == "OK"
+        case .failure(let err):
+            Logger.shared.debug("restoreViewState failed for \(name): \(err.localizedDescription)")
+            return false
         }
     }
 
@@ -284,6 +285,10 @@ final class ExcelBridge: @unchecked Sendable {
     // MARK: - Compiled In-Process NSAppleScript Execution
 
     private func callHandler(_ handlerName: String, args: [String]) -> Result<String, Error> {
+        callDescriptor(handlerName, args: args).map { $0.stringValue ?? "" }
+    }
+
+    private func callDescriptor(_ handlerName: String, args: [String]) -> Result<NSAppleEventDescriptor, Error> {
         serialQueue.sync {
             guard let script = ensureCompiledScript() else {
                 return .failure(NSError(
@@ -325,7 +330,7 @@ final class ExcelBridge: @unchecked Sendable {
                 ))
             }
 
-            return .success(output.stringValue ?? "")
+            return .success(output)
         }
     }
 
@@ -364,60 +369,50 @@ final class ExcelBridge: @unchecked Sendable {
     // MARK: - Embedded AppleScript Handlers (Arguments passed safely via AE descriptors)
 
     private static let appleScriptSource = #"""
+on autoload_workbook_path(wbIndex)
+    tell application "Microsoft Excel"
+        set wb to workbook wbIndex
+        set wbFull to full name of wb
+        if wbFull is missing value then error "Workbook path unavailable"
+        set wbFull to wbFull as text
+        if wbFull starts with "http://" or wbFull starts with "https://" then return "cloud:" & ((name of wb) as text)
+    end tell
+    if wbFull does not start with "/" and wbFull contains ":" then return POSIX path of wbFull
+    return wbFull
+end autoload_workbook_path
+
+on autoload_open_paths()
+    with timeout of 8 seconds
+        tell application "Microsoft Excel"
+            set pathsFound to {}
+            set wbCount to count of workbooks
+            repeat with i from 1 to wbCount
+                set end of pathsFound to my autoload_workbook_path(i)
+            end repeat
+            if (count of workbooks) is not wbCount then error "Workbooks changed during enumeration"
+            return pathsFound
+        end tell
+    end timeout
+end autoload_open_paths
+
 on autoload_find_workbook_index(targetPosix, targetAltPosix, targetName)
     tell application "Microsoft Excel"
-        set wbCount to 0
-        try
-            set wbCount to count of workbooks
-        end try
-        if wbCount is 0 then return 0
-
         set nameMatchCount to 0
         set nameMatchIdx to 0
-
+        set wbCount to count of workbooks
         repeat with i from 1 to wbCount
-            set wb to workbook i
-            set wbFull to ""
-            set wbName to ""
-            try
-                set wbFull to (full name of wb) as text
-            end try
-            try
-                set wbName to (name of wb) as text
-            end try
-
-            set wbPosix to wbFull
-            if wbFull does not start with "/" and wbFull does not start with "http://" and wbFull does not start with "https://" and wbFull contains ":" then
-                try
-                    set wbPosix to POSIX path of wbFull
-                end try
-            end if
-
-            if wbPosix is equal to targetPosix or wbPosix is equal to targetAltPosix then
+            set wbPath to my autoload_workbook_path(i)
+            if wbPath is equal to targetPosix or wbPath is equal to targetAltPosix then
                 return i
-            else if (wbFull starts with "http://" or wbFull starts with "https://") and wbName is equal to targetName then
+            else if wbPath is equal to ("cloud:" & targetName) then
                 set nameMatchCount to nameMatchCount + 1
                 set nameMatchIdx to i
             end if
         end repeat
-
-        if nameMatchCount is 1 then
-            return nameMatchIdx
-        end if
+        if nameMatchCount is 1 then return nameMatchIdx
         return 0
     end tell
 end autoload_find_workbook_index
-
-on autoload_is_open(targetPosix, targetAltPosix, targetName)
-    with timeout of 8 seconds
-        set wbIdx to my autoload_find_workbook_index(targetPosix, targetAltPosix, targetName)
-        if wbIdx is 0 then
-            return "CLOSED"
-        else
-            return "OPEN"
-        end if
-    end timeout
-end autoload_is_open
 
 on autoload_focus(targetPosix, targetAltPosix, targetName)
     with timeout of 8 seconds
@@ -452,11 +447,8 @@ on autoload_prepare_close(targetPosix, targetAltPosix, targetName)
         tell application "Microsoft Excel"
             set matchedWB to workbook wbIdx
 
-            set isSaved to true
-            try
-                set isSaved to saved of matchedWB
-            end try
-            if isSaved is false then
+            set isSaved to saved of matchedWB
+            if isSaved is not true then
                 return "UNSAVED"
             end if
 

@@ -1,58 +1,52 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// Central event-driven coordinator for AutoLoad Excel.
 /// Maintains watched files, FSEvents stream, write-stability debouncing, zero-polling close detection,
 /// and automatic self-termination when no watched workbooks remain.
 final class DaemonController: @unchecked Sendable {
     private final class WatchedEntry {
+        // Only the ID crosses queue boundaries. Mutable state stays on stateQueue.
+        let id = UUID()
         let canonicalPath: String
         let parentDirectory: String
         let filename: String
-        var observedLockFilePath: String?
+        var hasLockFileObserved: Bool
         let readOnly: Bool
 
         var lastLoadedFingerprint: FileFingerprint?
-        var lastSkippedUnsavedHash: String?
+        var lastSkippedUnsavedHash: SHA256.Digest?
+        var lastExcelSafeSave: Date?
+        var safeSaveStat: FileStability.QuickStat?
+        var checkGeneration = 0
+        let lockFilePaths: [String]
         var reloadCount: Int = 0
         var lastReloadDate: Date?
-        var hasLockFileObserved: Bool { observedLockFilePath != nil }
         var isReloading: Bool = false
-        var ignoreEventsUntil: Date = .distantPast
+        var changedDuringReload = false
+        var deferChecksUntil: Date = .distantPast
         var retryAttempt: Int = 0
-        var pendingDebounce: DispatchWorkItem?
+        var pendingReloadWork: DispatchWorkItem?
         var pendingCloseCheck: DispatchWorkItem?
         var activePowerToken: NSObjectProtocol?
 
         init(canonicalPath: String, readOnly: Bool) {
             self.canonicalPath = canonicalPath
             let url = URL(fileURLWithPath: canonicalPath)
-            self.parentDirectory = url.deletingLastPathComponent().path
+            let directory = url.deletingLastPathComponent()
+            self.parentDirectory = directory.path
             self.filename = url.lastPathComponent
             self.readOnly = readOnly
-            self.observedLockFilePath = Self.detectExistingLockFile(parentDir: self.parentDirectory, canonicalPath: canonicalPath)
-        }
-
-        static func detectExistingLockFile(parentDir: String, canonicalPath: String) -> String? {
-            let parentURL = URL(fileURLWithPath: parentDir, isDirectory: true)
-            for candidate in AppConfig.excelLockFilenameCandidates(for: canonicalPath) {
-                let p = parentURL.appendingPathComponent(candidate).path
-                if FileManager.default.fileExists(atPath: p) {
-                    return p
-                }
+            self.lockFilePaths = AppConfig.excelLockFilenameCandidates(for: canonicalPath).map {
+                directory.appendingPathComponent($0, isDirectory: false).path
             }
-            return nil
+            self.hasLockFileObserved = lockFilePaths.contains(where: FileManager.default.fileExists(atPath:))
         }
 
         func currentLockFileExists() -> Bool {
-            if let existing = observedLockFilePath, FileManager.default.fileExists(atPath: existing) {
-                return true
-            }
-            if let detected = Self.detectExistingLockFile(parentDir: parentDirectory, canonicalPath: canonicalPath) {
-                observedLockFilePath = detected
-                return true
-            }
-            return false
+            hasLockFileObserved = lockFilePaths.contains(where: FileManager.default.fileExists(atPath:))
+            return hasLockFileObserved
         }
 
         func beginShortReloadActivity() {
@@ -71,9 +65,14 @@ final class DaemonController: @unchecked Sendable {
             }
         }
 
+        func invalidateReloadCheck() {
+            checkGeneration += 1
+            pendingReloadWork?.cancel()
+            pendingReloadWork = nil
+        }
+
         func cancelPendingWork() {
-            pendingDebounce?.cancel()
-            pendingDebounce = nil
+            invalidateReloadCheck()
             pendingCloseCheck?.cancel()
             pendingCloseCheck = nil
             endShortReloadActivity()
@@ -81,22 +80,21 @@ final class DaemonController: @unchecked Sendable {
     }
 
     private let stateQueue = DispatchQueue(label: "com.autoload-excel.state", qos: .utility)
+    // Serialize expensive reads without blocking IPC, debounce timers or event processing.
+    private let fileQueue = DispatchQueue(label: "com.autoload-excel.files", qos: .utility)
+    // Excel has one active window. Don't run overlapping close/reopen/restore sequences.
+    private let reloadQueue = DispatchQueue(label: "com.autoload-excel.reload", qos: .utility)
     private let excelBridge = ExcelBridge()
     private var directoryWatcher: DirectoryWatcher?
     private var ipcServer: IPCServer?
 
     private var entries: [String: WatchedEntry] = [:] // key: canonicalPath
-    private var lastExcelSafeSaveByFile: [String: Date] = [:] // key: canonicalPath
     private var locklessSweepTimer: DispatchSourceTimer?
+    private var queuedCloseChecks: [String: UUID] = [:]
+    private var checkingClosures = false
     private var idleStartupTimer: DispatchSourceTimer?
     private var workspaceObserver: NSObjectProtocol?
     private var isShuttingDown = false
-
-    private let isoFormatter: ISO8601DateFormatter = {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime]
-        return fmt
-    }()
 
     func start() throws {
         directoryWatcher = DirectoryWatcher { [weak self] events in
@@ -213,7 +211,7 @@ final class DaemonController: @unchecked Sendable {
                     if let entry = entries.removeValue(forKey: canon) {
                         entry.cancelPendingWork()
                         removed += 1
-                        Logger.shared.info("Unwatched: \(canon)")
+                        Logger.shared.debug("Unwatched: \(canon)")
                     }
                 }
                 refreshWatchersLocked()
@@ -237,13 +235,16 @@ final class DaemonController: @unchecked Sendable {
     }
 
     private func handleOpenOrWatch(paths: [String], openInExcel: Bool, readOnly: Bool) -> IPCResponse {
+        var seen = Set<String>()
         var added: [String] = []
+        var probePaths: [String] = []
         var skipped: [String] = []
         var errors: [String] = []
 
         for rawPath in paths {
             let canon = AppConfig.canonicalPath(rawPath)
-            guard FileManager.default.fileExists(atPath: canon) else {
+            guard seen.insert(canon).inserted else { continue }
+            guard let initialStat = FileStability.quickStat(path: canon) else {
                 skipped.append("\(rawPath) (文件不存在)")
                 continue
             }
@@ -262,35 +263,50 @@ final class DaemonController: @unchecked Sendable {
                 }
             }
 
-            let fp = FileStability.fingerprint(path: canon)
+            // Re-registering an existing watch must not absorb a pending external edit.
+            let tracked = stateQueue.sync { entries[canon] != nil }
+            let fp = tracked ? nil : fileQueue.sync {
+                FileStability.fingerprint(path: canon, expected: initialStat)
+            }
             stateQueue.sync {
                 idleStartupTimer?.cancel()
                 idleStartupTimer = nil
 
                 if let existing = entries[canon] {
-                    existing.lastLoadedFingerprint = fp ?? existing.lastLoadedFingerprint
-                    existing.lastSkippedUnsavedHash = nil
-                    existing.ignoreEventsUntil = Date().addingTimeInterval(1.5)
-                    Logger.shared.info("Refreshed watch on already-tracked file: \(canon)")
-                } else {
-                    let entry = WatchedEntry(canonicalPath: canon, readOnly: readOnly)
-                    entry.lastLoadedFingerprint = fp
-                    entry.ignoreEventsUntil = Date().addingTimeInterval(2.0)
-                    entries[canon] = entry
-                    Logger.shared.info("Started watching: \(canon) (lockObserved=\(entry.hasLockFileObserved))")
-                }
-                refreshWatchersLocked()
-                // Re-probe lock file after Excel finishes initial open (closes startup race window)
-                let canonCopy = canon
-                stateQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                    guard let self, let e = self.entries[canonCopy] else { return }
-                    if !e.hasLockFileObserved && e.currentLockFileExists() {
-                        Logger.shared.debug("Observed Excel lock file after open for \(e.filename)")
-                        self.updateLocklessSweepTimerLocked()
+                    if existing.pendingReloadWork == nil && !existing.isReloading &&
+                        existing.lastLoadedFingerprint?.stat != FileStability.quickStat(path: canon) {
+                        scheduleReloadCheckLocked(for: existing, delay: AppConfig.debounceSeconds)
                     }
+                    return
                 }
+                let entry = WatchedEntry(canonicalPath: canon, readOnly: readOnly)
+                entry.lastLoadedFingerprint = fp
+                entry.deferChecksUntil = Date().addingTimeInterval(2.0)
+                entries[canon] = entry
+                directoryWatcher?.addDirectory(entry.parentDirectory)
+                if !entry.hasLockFileObserved {
+                    probePaths.append(canon)
+                    updateLocklessSweepTimerLocked()
+                }
+                // Cover writes during Excel launch, initial hashing or stream registration.
+                if fp == nil || fp?.stat != FileStability.quickStat(path: canon) {
+                    scheduleReloadCheckLocked(for: entry, delay: AppConfig.debounceSeconds)
+                }
+                Logger.shared.debug("Started watching: \(canon) (lockObserved=\(entry.hasLockFileObserved))")
             }
             added.append(canon)
+        }
+
+        // One delayed probe per batch for lock files created during Excel startup.
+        if !probePaths.isEmpty {
+            stateQueue.asyncAfter(deadline: .now() + 2.5) { [weak self, probePaths] in
+                guard let self, !self.isShuttingDown else { return }
+                for path in probePaths {
+                    guard let entry = self.entries[path], !entry.hasLockFileObserved else { continue }
+                    _ = entry.currentLockFileExists()
+                }
+                self.updateLocklessSweepTimerLocked()
+            }
         }
 
         let statuses = stateQueue.sync { currentStatusesLocked() }
@@ -327,20 +343,7 @@ final class DaemonController: @unchecked Sendable {
 
             for event in events {
                 let evPath = event.path
-                let evURL = URL(fileURLWithPath: evPath)
-                let evName = evURL.lastPathComponent
-                let evDir = evURL.deletingLastPathComponent().path
-
-                // 1. Detect Microsoft Excel's own macOS sandbox safe-save sibling (e.g. "report.xlsx.sb-a1b2c3d4-xyz")
-                //    so pressing Cmd+S in Excel does NOT trigger an unnecessary self-reload.
-                for (canon, entry) in self.entries where entry.parentDirectory == evDir {
-                    if evName.hasPrefix(entry.filename + ".sb-") {
-                        self.lastExcelSafeSaveByFile[canon] = now
-                        Logger.shared.debug("Detected Excel safe-save artifact for \(entry.filename): \(evName)")
-                    }
-                }
-
-                // 2. Direct target file match (or directory rescan requested by kernel)
+                // Only a kernel rescan needs to consider all watched directories.
                 if event.isMustScanSubDirs {
                     for (canon, entry) in self.entries {
                         if entry.parentDirectory == evPath || canon.hasPrefix(evPath + "/") {
@@ -355,27 +358,30 @@ final class DaemonController: @unchecked Sendable {
                     continue
                 }
 
-                // 3. Excel lock-file (~$filename) lifecycle tracking for zero-polling close detection
-                if evName.hasPrefix("~$") {
-                    for (canon, entry) in self.entries where entry.parentDirectory == evDir {
-                        let matchesLock =
-                            (entry.observedLockFilePath == evPath) ||
-                            AppConfig.matchesExcelLockFilename(evName, for: canon)
-                        guard matchesLock else { continue }
+                // Avoid constructing URLs and scanning all workbooks for unrelated events.
+                if let marker = evPath.range(of: ".sb-", options: [.backwards, .literal]),
+                   !evPath[marker.upperBound...].contains("/"),
+                   let entry = self.entries[String(evPath[..<marker.lowerBound])] {
+                    // FSEvents can deliver the sibling after the workbook itself.
+                    let snapshot = FileStability.quickStat(path: entry.canonicalPath)
+                    entry.lastExcelSafeSave = now
+                    entry.safeSaveStat = snapshot == entry.lastLoadedFingerprint?.stat ? nil : snapshot
+                    Logger.shared.debug("Detected Excel safe-save artifact for \(entry.filename)")
+                }
 
-                        if FileManager.default.fileExists(atPath: evPath) {
-                            let wasObserved = entry.hasLockFileObserved
-                            entry.observedLockFilePath = evPath
-                            if !wasObserved {
-                                Logger.shared.debug("Observed Excel lock file for \(entry.filename): \(evName)")
-                                self.updateLocklessSweepTimerLocked()
-                            }
-                            // Cancel any pending close check if lock file reappeared
-                            entry.pendingCloseCheck?.cancel()
-                            entry.pendingCloseCheck = nil
-                        } else if event.isRemoved || event.isRenamed {
-                            lockRemovedPaths.insert(canon)
+                guard evPath.utf8.contains(UInt8(ascii: "$")), evPath.contains("/~$") else { continue }
+                for (canon, entry) in self.entries where entry.lockFilePaths.contains(evPath) {
+                    if FileManager.default.fileExists(atPath: evPath) {
+                        let wasObserved = entry.hasLockFileObserved
+                        entry.hasLockFileObserved = true
+                        if !wasObserved {
+                            Logger.shared.debug("Observed Excel lock file for \(entry.filename)")
+                            self.updateLocklessSweepTimerLocked()
                         }
+                        entry.pendingCloseCheck?.cancel()
+                        entry.pendingCloseCheck = nil
+                    } else if event.isRemoved || event.isRenamed {
+                        lockRemovedPaths.insert(canon)
                     }
                 }
             }
@@ -383,7 +389,13 @@ final class DaemonController: @unchecked Sendable {
             // Trigger debounced reload evaluation for modified targets
             for canon in candidateReloadPaths {
                 guard let entry = self.entries[canon] else { continue }
-                if entry.isReloading || now < entry.ignoreEventsUntil {
+                // Associate the marker with only the first version after the save.
+                if let time = entry.lastExcelSafeSave, entry.safeSaveStat == nil,
+                   now.timeIntervalSince(time) < 3 {
+                    entry.safeSaveStat = FileStability.quickStat(path: canon)
+                }
+                if entry.isReloading {
+                    entry.changedDuringReload = true
                     continue
                 }
                 self.scheduleReloadCheckLocked(for: entry, delay: AppConfig.debounceSeconds)
@@ -392,24 +404,22 @@ final class DaemonController: @unchecked Sendable {
             // Trigger zero-polling close check when Excel deletes ~$filename lock file
             for canon in lockRemovedPaths {
                 guard let entry = self.entries[canon] else { continue }
-                if entry.isReloading || now < entry.ignoreEventsUntil {
-                    continue
-                }
                 self.scheduleLockCloseCheckLocked(for: entry)
             }
         }
     }
 
     private func scheduleReloadCheckLocked(for entry: WatchedEntry, delay: TimeInterval) {
-        entry.pendingDebounce?.cancel()
+        entry.invalidateReloadCheck()
         entry.beginShortReloadActivity()
 
         let path = entry.canonicalPath
         let work = DispatchWorkItem { [weak self] in
             self?.evaluateAndReload(canonicalPath: path)
         }
-        entry.pendingDebounce = work
-        stateQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        entry.pendingReloadWork = work
+        let wait = max(delay, entry.deferChecksUntil.timeIntervalSinceNow)
+        stateQueue.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     private func scheduleLockCloseCheckLocked(for entry: WatchedEntry) {
@@ -420,14 +430,15 @@ final class DaemonController: @unchecked Sendable {
         }
         entry.pendingCloseCheck = work
         // Wait 1.5s in case Excel temporarily toggled the lock file during save
-        stateQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        let wait = max(1.5, entry.deferChecksUntil.timeIntervalSinceNow)
+        stateQueue.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     // MARK: - Reload Evaluation & Execution
 
     private func evaluateAndReload(canonicalPath: String) {
         guard let entry = entries[canonicalPath], !isShuttingDown else { return }
-        entry.pendingDebounce = nil
+        entry.pendingReloadWork = nil
 
         // 1. Check file exists and stat()
         guard let st = FileStability.quickStat(path: canonicalPath) else {
@@ -437,44 +448,50 @@ final class DaemonController: @unchecked Sendable {
         }
 
         // 2. Fast-path skip if (size, mtime_ns, inode) is identical to last loaded state (zero disk read!)
-        if let prev = entry.lastLoadedFingerprint,
-           prev.size == st.size,
-           prev.mtimeNanoseconds == st.mtimeNanoseconds,
-           prev.inode == st.inode {
+        if entry.lastLoadedFingerprint?.stat == st {
             entry.retryAttempt = 0
             entry.endShortReloadActivity()
             return
         }
 
-        // 3. Structural completeness check (ZIP EOCD for .xlsx/.xlsm/.xlsb/.ods, OLE2 for .xls)
-        if !FileStability.isStructurallyComplete(path: canonicalPath) {
-            retryOrGiveUpLocked(entry: entry, reason: "file write incomplete (ZIP EOCD / header not ready)")
-            return
-        }
-
-        // 4. Re-stat quiescence check (ensures non-ZIP files like CSV aren't still actively growing)
+        // CSV/XLS writes must remain stable for another 120 ms. Wait concurrently across files.
         let ext = URL(fileURLWithPath: canonicalPath).pathExtension.lowercased()
-        if !AppConfig.zipBasedExtensions.contains(ext) {
-            usleep(120_000) // 120ms quiescence check for streaming CSV/XLS writes
-            if let st2 = FileStability.quickStat(path: canonicalPath), st2 != st {
-                retryOrGiveUpLocked(entry: entry, reason: "file still growing")
-                return
+        let delay = AppConfig.zipBasedExtensions.contains(ext) ? 0.0 : 0.12
+        let watchID = entry.id
+        let generation = entry.checkGeneration
+        // A weak reference lets an already-running hash notice cancellation without a retain cycle.
+        weak var readWork: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let task = readWork, !task.isCancelled else { return }
+            let ready = FileStability.quickStat(path: canonicalPath) == st &&
+                FileStability.isStructurallyComplete(path: canonicalPath, ext: ext, stat: st)
+            let fp = ready ? FileStability.fingerprint(path: canonicalPath, expected: st) {
+                task.isCancelled
+            } : nil
+            guard !task.isCancelled else { return }
+            self.stateQueue.async {
+                // An event, unwatch or re-registration can supersede an in-flight read.
+                guard let entry = self.entries[canonicalPath], entry.id == watchID,
+                      entry.checkGeneration == generation, !self.isShuttingDown else { return }
+                entry.pendingReloadWork = nil
+                guard let fp else {
+                    self.retryOrGiveUpLocked(entry: entry, reason: "file incomplete, changing or unreadable")
+                    return
+                }
+                self.reloadIfChangedLocked(entry: entry, newFingerprint: fp)
             }
         }
+        readWork = work
+        entry.pendingReloadWork = work
+        fileQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
 
-        // 5. Compute streaming SHA-256 to deduplicate metadata-only touches or identical rewrites
-        guard let newHash = FileStability.sha256(path: canonicalPath) else {
-            retryOrGiveUpLocked(entry: entry, reason: "unable to hash file")
-            return
-        }
-
-        let newFingerprint = FileFingerprint(
-            size: st.size,
-            mtimeNanoseconds: st.mtimeNanoseconds,
-            inode: st.inode,
-            sha256: newHash
-        )
-
+    private func reloadIfChangedLocked(entry: WatchedEntry, newFingerprint: FileFingerprint) {
+        let canonicalPath = entry.canonicalPath
+        let newHash = newFingerprint.sha256
+        let isSelfSave = entry.safeSaveStat == newFingerprint.stat
+        entry.lastExcelSafeSave = nil
+        entry.safeSaveStat = nil
         if let prevHash = entry.lastLoadedFingerprint?.sha256, prevHash == newHash {
             entry.lastLoadedFingerprint = newFingerprint
             entry.retryAttempt = 0
@@ -483,31 +500,43 @@ final class DaemonController: @unchecked Sendable {
             return
         }
 
-        // 6. Filter out Microsoft Excel's own Cmd+S safe-save
-        if let safeSaveTime = lastExcelSafeSaveByFile[canonicalPath],
-           Date().timeIntervalSince(safeSaveTime) < 3.0 {
+        // Filter out Microsoft Excel's own Cmd+S safe-save
+        if isSelfSave {
             entry.lastLoadedFingerprint = newFingerprint
             entry.lastSkippedUnsavedHash = nil
             entry.retryAttempt = 0
             entry.endShortReloadActivity()
-            Logger.shared.info("Ignored self-save from Microsoft Excel for \(entry.filename); updated baseline fingerprint.")
+            Logger.shared.debug("Ignored self-save from Microsoft Excel for \(entry.filename); updated baseline fingerprint.")
             return
         }
 
-        // 7. Execute reload on a background queue so FSEvents / IPC stay responsive
-        // Note: do NOT reset retryAttempt here — only reset on confirmed success so failures back off cleanly!
-        entry.isReloading = true
         let filename = entry.filename
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let watchID = entry.id
+        let generation = entry.checkGeneration
+        let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            Logger.shared.info("Reloading modified workbook: \(filename) (size=\(st.size) bytes)")
+            // A different workbook may have kept Excel busy. Recheck before closing anything.
+            let canReload = self.stateQueue.sync {
+                guard let entry = self.entries[canonicalPath], entry.id == watchID,
+                      entry.checkGeneration == generation, !self.isShuttingDown else { return false }
+                entry.pendingReloadWork = nil
+                guard FileStability.quickStat(path: canonicalPath) == newFingerprint.stat else {
+                    self.retryOrGiveUpLocked(entry: entry, reason: "file changed while waiting for Excel")
+                    return false
+                }
+                entry.isReloading = true
+                return true
+            }
+            guard canReload else { return }
+            Logger.shared.debug("Reloading modified workbook: \(filename) (size=\(newFingerprint.stat.size) bytes)")
             let result = self.excelBridge.reloadWorkbook(path: canonicalPath)
 
             self.stateQueue.async {
-                guard let currentEntry = self.entries[canonicalPath] else { return }
+                guard let currentEntry = self.entries[canonicalPath], currentEntry.id == watchID else { return }
                 currentEntry.isReloading = false
                 currentEntry.endShortReloadActivity()
+                let checkAgain = currentEntry.changedDuringReload
+                currentEntry.changedDuringReload = false
 
                 switch result {
                 case .closedAndCaptured(let state):
@@ -516,11 +545,10 @@ final class DaemonController: @unchecked Sendable {
                     currentEntry.retryAttempt = 0
                     currentEntry.reloadCount += 1
                     currentEntry.lastReloadDate = Date()
-                    currentEntry.ignoreEventsUntil = Date().addingTimeInterval(1.5)
-                    if currentEntry.currentLockFileExists() {
-                        self.updateLocklessSweepTimerLocked()
-                    }
-                    Logger.shared.info(
+                    currentEntry.deferChecksUntil = Date().addingTimeInterval(1.5)
+                    _ = currentEntry.currentLockFileExists()
+                    self.updateLocklessSweepTimerLocked()
+                    Logger.shared.debug(
                         "Reload #\(currentEntry.reloadCount) complete for \(filename) " +
                         "(sheet=\(state.sheetName ?? "-"), cell=\(state.cellAddress ?? "-"))"
                     )
@@ -547,9 +575,15 @@ final class DaemonController: @unchecked Sendable {
                 case .busyOrError(let msg):
                     Logger.shared.warn("Excel busy/error while reloading \(filename): \(msg)")
                     self.retryOrGiveUpLocked(entry: currentEntry, reason: "Excel busy: \(msg)")
+                    return
+                }
+                if checkAgain, self.entries[canonicalPath] === currentEntry {
+                    self.scheduleReloadCheckLocked(for: currentEntry, delay: AppConfig.debounceSeconds)
                 }
             }
         }
+        entry.pendingReloadWork = work
+        reloadQueue.async(execute: work)
     }
 
     private func retryOrGiveUpLocked(entry: WatchedEntry, reason: String) {
@@ -573,23 +607,54 @@ final class DaemonController: @unchecked Sendable {
         entry.pendingCloseCheck = nil
 
         // If lock file reappeared, workbook is still open
-        if entry.currentLockFileExists() {
-            return
-        }
-        if entry.isReloading || Date() < entry.ignoreEventsUntil {
+        let lockExists = entry.currentLockFileExists()
+        updateLocklessSweepTimerLocked()
+        if lockExists { return }
+        if entry.isReloading || Date() < entry.deferChecksUntil {
+            scheduleLockCloseCheckLocked(for: entry)
             return
         }
 
-        let filename = entry.filename
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        queuedCloseChecks[canonicalPath] = entry.id
+        runCloseChecksLocked()
+    }
+
+    // Merge lock removals and periodic checks. Serialize with reloads so a temporary
+    // close between capture and reopen never counts as the user closing the workbook.
+    private func runCloseChecksLocked() {
+        guard !checkingClosures, !queuedCloseChecks.isEmpty, !isShuttingDown else { return }
+        checkingClosures = true
+        reloadQueue.async { [weak self] in
             guard let self else { return }
-            let isOpen = self.excelBridge.isWorkbookOpen(path: canonicalPath)
-            self.stateQueue.async {
-                guard !self.isShuttingDown else { return }
-                if isOpen == false {
-                    Logger.shared.info("Lock file removed and Excel confirmed \(filename) is closed; stopping watch.")
-                    self.removeEntryAndMaybeExitLocked(canonicalPath: canonicalPath)
+            let batch = self.stateQueue.sync {
+                let pending = self.queuedCloseChecks
+                self.queuedCloseChecks.removeAll()
+                let now = Date()
+                return pending.filter { path, id in
+                    guard let entry = self.entries[path], entry.id == id else { return false }
+                    return !entry.hasLockFileObserved && !entry.isReloading && now >= entry.deferChecksUntil
                 }
+            }
+            let closed = self.excelBridge.closedWorkbooks(paths: Array(batch.keys))
+            self.stateQueue.async {
+                self.checkingClosures = false
+                guard !self.isShuttingDown else { return }
+                var removed = false
+                for path in closed {
+                    guard let entry = self.entries[path], entry.id == batch[path],
+                          !entry.isReloading, !entry.hasLockFileObserved,
+                          !entry.currentLockFileExists() else { continue }
+                    entry.cancelPendingWork()
+                    self.entries.removeValue(forKey: path)
+                    removed = true
+                }
+                if removed {
+                    self.refreshWatchersLocked()
+                    if self.entries.isEmpty { self.shutdown(reason: "All watched Excel workbooks closed") }
+                } else if !closed.isEmpty {
+                    self.updateLocklessSweepTimerLocked()
+                }
+                self.runCloseChecksLocked()
             }
         }
     }
@@ -640,26 +705,14 @@ final class DaemonController: @unchecked Sendable {
 
     private func sweepLocklessEntries() {
         guard !isShuttingDown else { return }
-        let candidates = entries.values.filter { !$0.hasLockFileObserved && !$0.isReloading }.map(\.canonicalPath)
-        guard !candidates.isEmpty else {
-            updateLocklessSweepTimerLocked()
+        guard excelBridge.isExcelRunning() else {
+            shutdown(reason: "Excel not running during sweep")
             return
         }
-
-        DispatchQueue.global(qos: .background).async { [weak self] in
-            guard let self else { return }
-            guard self.excelBridge.isExcelRunning() else {
-                self.shutdown(reason: "Excel not running during sweep")
-                return
-            }
-            for path in candidates {
-                if self.excelBridge.isWorkbookOpen(path: path) == false {
-                    self.stateQueue.async {
-                        self.removeEntryAndMaybeExitLocked(canonicalPath: path)
-                    }
-                }
-            }
+        for (path, entry) in entries where !entry.hasLockFileObserved && !entry.isReloading {
+            queuedCloseChecks[path] = entry.id
         }
+        runCloseChecksLocked()
     }
 
     private func armIdleStartupTimer() {
@@ -683,7 +736,7 @@ final class DaemonController: @unchecked Sendable {
                 WatchedFileStatus(
                     path: entry.canonicalPath,
                     reloadCount: entry.reloadCount,
-                    lastReloadISO: entry.lastReloadDate.map { isoFormatter.string(from: $0) },
+                    lastReloadISO: entry.lastReloadDate?.ISO8601Format(),
                     hasLockFileObserved: entry.hasLockFileObserved,
                     pausedDueToUnsaved: entry.lastSkippedUnsavedHash != nil,
                     readOnly: entry.readOnly

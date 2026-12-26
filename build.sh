@@ -28,7 +28,8 @@ if [ ! -f "$SCRIPT_DIR/Resources/AppIcon.icns" ]; then
 fi
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BUILD_DIR/autoload-excel" "$APP_BUNDLE/Contents/MacOS/autoload-excel"
+# Keep local symbols in the standalone build for profiling, omit them from the shipped app.
+strip -x -o "$APP_BUNDLE/Contents/MacOS/autoload-excel" "$BUILD_DIR/autoload-excel"
 chmod +x "$APP_BUNDLE/Contents/MacOS/autoload-excel"
 cp "$SCRIPT_DIR/Resources/AppInfo.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"

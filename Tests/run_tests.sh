@@ -107,6 +107,12 @@ if r.returncode != 0:
 PY
 pass "Bundle plists, Quick Action wflow, and Excel AppleScript dictionary compilation valid"
 
+# Exercise cancellation and Apple event list parsing without starting Excel.
+swiftc -parse-as-library -module-cache-path /tmp/autoload-excel-swift-cache \
+    "$REPO_DIR"/Sources/{ExcelBridge,FileStability,Models,Logger}.swift \
+    "$SCRIPT_DIR/ResourceChecks.swift" -o "$TEST_ROOT/checks"
+"$TEST_ROOT/checks" "$TEST_ROOT"
+
 # 2. Create initial valid xlsx and start watching
 XLSX="$DATA_DIR/report.xlsx"
 make_valid_xlsx "$XLSX" "version-1"
@@ -120,13 +126,11 @@ MEM_MB="$(echo "$STATUS_OUT" | python3 -c 'import sys,re; m=re.search(r"物理�
 python3 -c "import sys; sys.exit(0 if float('$MEM_MB') < 40.0 else 1)" || fail "Memory footprint too high: ${MEM_MB} MB"
 pass "Low physical memory footprint verified (${MEM_MB} MB)"
 
-# Wait past initial 2.0s post-open event suppression window
-sleep 2.2
-
-# 3. Test in-place overwrite (simulates openpyxl wb.save)
+# 3. Update during startup, then repeat watch without absorbing the new contents.
 make_valid_xlsx "$XLSX" "version-2-inplace"
+"$BIN" watch "$XLSX" "$XLSX" >/dev/null
 wait_for_reload_count "report.xlsx" 1
-pass "In-place .xlsx overwrite triggered reload #1"
+pass "Immediate in-place overwrite survived duplicate registration and triggered reload #1"
 
 # Wait past 1.5s post-reload suppression window
 sleep 1.8
@@ -143,9 +147,7 @@ make_valid_xlsx "$XLSX" "version-3-complete"
 wait_for_reload_count "report.xlsx" 2
 pass "Completed .xlsx write triggered reload #2"
 
-sleep 1.8
-
-# 5. Test atomic replace (write temp file + os.replace -> changes inode!)
+# 5. Test atomic replace during the 1.5s post-reload window (write temp file + os.replace -> changes inode!)
 python3 - "$XLSX" "$DATA_DIR/report.xlsx.tmp" <<'PY'
 import os, sys, zipfile
 dst, tmp = sys.argv[1], sys.argv[2]
@@ -177,6 +179,11 @@ COUNT_AFTER_SELFSAVE="$(get_reload_count "report.xlsx")"
 [ "$COUNT_AFTER_SELFSAVE" = "3" ] || fail "Excel safe-save falsely triggered self-reload (count=$COUNT_AFTER_SELFSAVE)"
 pass "Microsoft Excel Cmd+S safe-save sibling filtered without self-reload"
 
+# The next external edit must not inherit the previous safe-save marker.
+make_valid_xlsx "$XLSX" "external-after-save"
+wait_for_reload_count "report.xlsx" 4
+pass "External edit immediately after safe-save reloaded"
+
 # 8. Test Chinese & spaces filename + CSV file in parallel
 CN_XLSX="$DATA_DIR/2026年 财务报表 (AI版).xlsx"
 CSV_FILE="$DATA_DIR/metrics.csv"
@@ -190,7 +197,65 @@ wait_for_reload_count "2026年 财务报表 (AI版).xlsx" 1
 wait_for_reload_count "metrics.csv" 1
 pass "Chinese/space filenames and .csv streaming writes both reloaded accurately"
 
-# 9. Test unwatch all -> automatic daemon self-exit (zero idle footprint)
+# 9. Exercise the ZIP fallback scan, including the largest legal comment and a false signature.
+python3 - "$XLSX" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "a") as zf:
+    zf.comment = b"PK\x05\x06" + b"z" * 65531
+PY
+wait_for_reload_count "report.xlsx" 5
+pass "ZIP with a 65535-byte comment and embedded EOCD signature reloaded"
+
+# 10. Observe a shortened Office lock name, then verify removal returns to lockless mode.
+LOCK="$DATA_DIR/~\$trics.csv"
+touch "$LOCK"
+sleep 0.6
+"$BIN" status | grep -A1 'metrics.csv' | grep -q '锁文件零轮询' || fail "Shortened lock file not observed"
+rm -f "$LOCK"
+sleep 2.1
+"$BIN" status | grep -A1 'metrics.csv' | grep -q '低功耗事件驱动' || fail "Lockless mode not restored"
+pass "Excel lock creation and removal tracked correctly"
+
+# 11. Exercise concurrent settling, multi-chunk hashing, unrelated events and cancellation.
+python3 - "$BIN" "$DATA_DIR" "$LOG_FILE" <<'PY'
+from pathlib import Path
+import subprocess, sys, time
+
+binary, folder, log = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+batch = [folder / f"batch-{i:02}.csv" for i in range(20)]
+cancel = folder / "cancel.csv"
+prefix = "1,2\n" * 32768
+for f in batch + [cancel]:
+    f.write_text(prefix + "3,4\n")
+
+def cli(*args):
+    return subprocess.check_output([binary, *args], text=True)
+
+cli("watch", *batch, cancel)
+time.sleep(2.2)
+for i in range(250):
+    (folder / f"unrelated-{i}.tmp").touch()
+cancel.write_text("0,0\n")
+cli("unwatch", cancel)
+start = time.monotonic()
+for i, f in enumerate(batch):
+    f.write_text(prefix + "5,6\n" if i else "")
+while time.monotonic() - start < 6:
+    if log.read_text().count("Reload #1 complete for batch-") == len(batch):
+        break
+    time.sleep(0.05)
+elapsed = time.monotonic() - start
+time.sleep(0.5)
+lines = log.read_text().splitlines()
+assert not any("reloadWorkbook:" in line and "cancel.csv" in line for line in lines)
+for f in batch:
+    assert sum("reloadWorkbook:" in line and f.name in line for line in lines) == 1, f
+print(f"20 simulated CSV reloads in {elapsed:.2f}s")
+cli("unwatch", *batch)
+PY
+pass "Batch CSV updates reloaded once per file, canceled work did not reload"
+
+# 12. Test unwatch all -> automatic daemon self-exit (zero idle footprint)
 "$BIN" unwatch "$XLSX" "$CN_XLSX" "$CSV_FILE" >/dev/null
 sleep 0.5
 AFTER_UNWATCH="$("$BIN" status)"

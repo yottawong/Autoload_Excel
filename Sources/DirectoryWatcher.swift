@@ -36,19 +36,28 @@ final class DirectoryWatcher: @unchecked Sendable {
         stop()
     }
 
+    /// Adding a workbook in an existing directory needs no rebuild or scan of other entries.
+    func addDirectory(_ directory: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard watchedDirectories.insert(directory).inserted || stream == nil else { return }
+        stopLocked()
+        startLocked(paths: Array(watchedDirectories).sorted())
+    }
+
     /// Updates the set of watched parent directories.
     /// Rebuilds the FSEvents stream ONLY if the directory set actually changed.
     func updateDirectories(_ directories: Set<String>) {
         lock.lock()
         defer { lock.unlock() }
 
-        let normalized = Set(directories.map { AppConfig.canonicalPath($0) })
-        if normalized == watchedDirectories {
+        // Derived from canonical workbook paths, already resolved by realpath().
+        if directories == watchedDirectories {
             return
         }
 
         stopLocked()
-        watchedDirectories = normalized
+        watchedDirectories = directories
 
         guard !watchedDirectories.isEmpty else {
             Logger.shared.info("DirectoryWatcher: no directories left to watch; FSEvents stream stopped.")

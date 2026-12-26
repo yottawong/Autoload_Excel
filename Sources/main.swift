@@ -88,6 +88,7 @@ struct AutoLoadExcelMain {
 
     // MARK: - Daemon Entrypoint (Single-instance LSUIElement Background Agent)
 
+    @MainActor
     private static func runDaemon(launchedByFinder: Bool) {
         // Ignore SIGPIPE globally; handle SIGTERM/SIGINT cleanly
         signal(SIGPIPE, SIG_IGN)
