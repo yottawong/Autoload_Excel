@@ -10,10 +10,21 @@ USER_APPS="$HOME/Applications"
 USER_SERVICES="$HOME/Library/Services"
 USER_BIN="$HOME/.local/bin"
 
-# Build fresh artifacts first unless --skip-build was passed and build artifacts exist
-if [ "${1:-}" != "--skip-build" ] || [ ! -d "$APP_SRC" ] || [ ! -d "$WORKFLOW_SRC" ]; then
+# Release archives contain the prebuilt app and workflow next to this installer.
+if [ ! -f "$SCRIPT_DIR/build.sh" ]; then
+    APP_SRC="$SCRIPT_DIR/AutoLoadExcel.app"
+    WORKFLOW_SRC="$SCRIPT_DIR/AutoLoad Excel.workflow"
+elif [ "${1:-}" != "--skip-build" ] || [ ! -d "$APP_SRC" ] || [ ! -d "$WORKFLOW_SRC" ]; then
     "$SCRIPT_DIR/build.sh"
 fi
+
+# Check the package before stopping or replacing an installed copy.
+if [ ! -x "$APP_SRC/Contents/MacOS/autoload-excel" ]; then
+    echo "安装包不完整，请重新下载并解压 AutoLoadExcel-macOS.zip。" >&2
+    exit 1
+fi
+codesign --verify --deep --strict "$APP_SRC"
+plutil -lint "$WORKFLOW_SRC/Contents/Info.plist" "$WORKFLOW_SRC/Contents/document.wflow"
 
 # Stop any previously running AutoLoad Excel daemon before replacing binary
 if [ -x "$USER_APPS/AutoLoadExcel.app/Contents/MacOS/autoload-excel" ]; then
@@ -24,12 +35,13 @@ echo "[Install 1/4] Installing AutoLoadExcel.app to $USER_APPS ..."
 mkdir -p "$USER_APPS"
 rm -rf "$USER_APPS/AutoLoadExcel.app"
 cp -R "$APP_SRC" "$USER_APPS/AutoLoadExcel.app"
-codesign --force --deep --sign - --identifier "com.autoload-excel.agent" "$USER_APPS/AutoLoadExcel.app" >/dev/null 2>&1 || true
 
 # Remove staging .app in build/ and unregister it so Finder "Open With" never shows duplicate entries
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 "$LSREGISTER" -u "$APP_SRC" >/dev/null 2>&1 || true
-rm -rf "$APP_SRC"
+if [ "$APP_SRC" = "$BUILD_DIR/AutoLoadExcel.app" ]; then
+    rm -rf "$APP_SRC"
+fi
 "$LSREGISTER" -f "$USER_APPS/AutoLoadExcel.app" >/dev/null 2>&1 || true
 touch "$USER_APPS/AutoLoadExcel.app"
 

@@ -19,7 +19,14 @@ jobs:
       - name: Build AutoLoadExcel.app and Quick Action
         run: |
           chmod +x build.sh install.sh uninstall.sh Resources/generate_quick_action.py Resources/generate_icon.swift Tests/run_tests.sh
-          ./build.sh
+          ./build.sh --universal
+          for arch in arm64 x86_64; do
+            lipo build/AutoLoadExcel.app/Contents/MacOS/autoload-excel -verify_arch "$arch"
+          done
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/AutoLoadExcel.app/Contents/Info.plist)
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
 
       - name: Package release archive
         run: |
@@ -28,8 +35,10 @@ jobs:
           mkdir -p dist/AutoLoadExcel-macOS
           cp -R "build/AutoLoadExcel.app" dist/AutoLoadExcel-macOS/
           cp -R "build/AutoLoad Excel.workflow" dist/AutoLoadExcel-macOS/
-          cp install.sh uninstall.sh README.md dist/AutoLoadExcel-macOS/
+          cp install.sh uninstall.sh README.md LICENSE dist/AutoLoadExcel-macOS/
           ditto -c -k --sequesterRsrc --keepParent "dist/AutoLoadExcel-macOS" "dist/AutoLoadExcel-macOS.zip"
+          unzip -tq dist/AutoLoadExcel-macOS.zip
+          unzip -tq dist/AutoLoadExcel-app.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

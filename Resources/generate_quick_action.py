@@ -32,7 +32,7 @@ EXCEL_UTIS = [
 ]
 
 
-def generate_workflow(output_workflow_dir: str, fallback_app_path: str) -> None:
+def generate_workflow(output_workflow_dir: str) -> None:
     if os.path.exists(output_workflow_dir):
         shutil.rmtree(output_workflow_dir)
 
@@ -61,16 +61,10 @@ def generate_workflow(output_workflow_dir: str, fallback_app_path: str) -> None:
         plistlib.dump(info_plist, f, fmt=plistlib.FMT_XML, sort_keys=True)
 
     # 2. document.wflow (Automator Quick Action running our lightweight Swift CLI)
-    shell_command = f'''#!/bin/zsh
+    shell_command = '''#!/bin/zsh
 set -euo pipefail
 
 BIN="$HOME/Applications/AutoLoadExcel.app/Contents/MacOS/autoload-excel"
-if [ ! -x "$BIN" ]; then
-    BIN="{fallback_app_path}/Contents/MacOS/autoload-excel"
-fi
-if [ ! -x "$BIN" ]; then
-    BIN="{os.path.dirname(fallback_app_path)}/autoload-excel"
-fi
 
 if [ ! -x "$BIN" ]; then
     /usr/bin/osascript -e 'display notification "未找到 AutoLoadExcel.app，请重新运行 install.sh 安装" with title "AutoLoad Excel"'
@@ -204,7 +198,7 @@ fi
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        print("Usage: generate_quick_action.py <output_workflow_dir> <fallback_app_path>", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print("Usage: generate_quick_action.py <output_workflow_dir>", file=sys.stderr)
         sys.exit(1)
-    generate_workflow(sys.argv[1], sys.argv[2])
+    generate_workflow(sys.argv[1])

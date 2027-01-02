@@ -34,9 +34,22 @@
 ### 环境要求
 - macOS 13+（支持 Apple Silicon 与 Intel）
 - 已安装 **Microsoft Excel**（`/Applications/Microsoft Excel.app`）
-- 已安装 Xcode Command Line Tools（系统自带 `swiftc`，如未安装可执行 `xcode-select --install`）
 
-### 一键编译并安装
+### 从发布包安装或升级（推荐）
+
+从 [GitHub Releases](https://github.com/yottawong/Autoload_Excel/releases/latest) 下载 **AutoLoadExcel-macOS.zip** 并解压。用终端进入解压后的 `AutoLoadExcel-macOS` 目录，运行以下命令，无需编译。
+
+```zsh
+./install.sh
+```
+
+安装后，通过访达的「打开方式」或「快速操作」重新打开要监听的表格。升级会停止旧版的监听进程。
+
+`AutoLoadExcel-app.zip` 仅包含应用，不含访达快速操作或命令行安装脚本。发布包使用本地签名，未经 Apple 公证，首次打开时 macOS 可能提示安全限制。
+
+### 从源码编译并安装
+
+此方式需要 Xcode Command Line Tools（可执行 `xcode-select --install` 安装）。
 
 ```zsh
 git clone https://github.com/yottawong/Autoload_Excel.git
